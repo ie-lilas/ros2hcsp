@@ -1,0 +1,996 @@
+%type: module
+
+module Timer(
+  __ID,
+  __PERIOD,
+  __JITTER,
+  __TIME_STEP
+):
+  begin
+    id := __ID;
+    period := __PERIOD;
+    jitter := __JITTER;
+    time_step := __TIME_STEP;
+
+    state := "Stop";
+    {
+      if (state == "Stop"){
+        start[id]?;   
+        state := "Start";
+      }
+      else if (state == "Start"){
+        t := 0;
+        {
+          {t_dot = 1 & t < period} |> [](
+            stop[id]? --> state := "Stop";
+          )
+        }*(state == "Start" && t < period) 
+        # 模拟抖动
+        if(jitter != 0){
+          count := 0;
+          {
+            rnd := bernoulli(0.5);
+            if(rnd == 1){
+              t := 0;
+              {
+                {t_dot = 1 & t < time_step} |> [](
+                  stop[id]? --> state := "Stop";
+                )
+              }*(state == "Start" && t < time_step)
+            }
+            count := count + 1;
+          }*(state == "Start" && count < jitter / time_step)
+        }
+        if(state == "Start"){timer[id]!"trigger";}
+      }
+    }*
+  end
+endmodule
+
+module InBuffer(
+  __ID,
+  __EXECUTOR_ID,
+  __CALLBACK_ID,
+  __CALLBACK_TYPE,
+  __CALLBACK_GROUP_ID,
+  __TIMER_ID,
+  __BUFFER_SIZE
+):
+  output msg_cnt,buffer_occupancy = len(msg_queue),overflow;
+  procedure PushMsg begin
+    msg_cnt := msg_cnt + 1;
+    now?current_time;
+    if(len(msg_queue) < buffer_size){
+      msg_queue := push(msg_queue,{data:data,rk:msg_cnt,time:current_time});
+    }
+    else {
+      overflow := overflow + 1;
+      i := 0;
+      min_id := -1;
+      min_num := 2147483647;
+      {
+        if(msg_queue[i].rk < min_num){
+          min_num := msg_queue[i].rk;
+          min_id := i;
+        }
+        i := i + 1;
+      }*(i < len(msg_queue))
+      msg_queue[min_id] := {data:data,rk:msg_cnt,time:current_time};
+    }
+    data := 0;
+  end
+
+  procedure PopMsg begin
+    ready := 0;
+    msg_queue := get(msg_queue);
+  end
+
+  procedure ResponsePoll begin
+    if(ready == 0){
+      ready := 1;
+      poll_res[executor_id]!{
+        id: callback_id,
+        type: callback_type,
+        priority: priority,
+        group_id: callback_group_id,
+        inbuffer_id: id
+      };
+    }
+    else{
+      poll_res[executor_id]!"NULL";
+    }
+  end
+
+  procedure Clear begin
+    {
+      if(len(msg_queue) > 0){
+        msg_queue := get(msg_queue);
+      }
+    }*(len(msg_queue) > 0)
+    priority := 0;
+  end
+
+  procedure Start begin
+    state := "Active";
+    register[executor_id]!id; # 向 Executor 注册
+    response[id]?priority;    # 得到同类型调度优先级
+  end
+
+  procedure Stop begin
+    state := "Inactive";
+    @Clear;
+    unregister[executor_id]!id;
+  end
+
+  begin
+    id := __ID;
+    executor_id := __EXECUTOR_ID;
+    callback_id := __CALLBACK_ID;
+    callback_type := __CALLBACK_TYPE;
+    callback_group_id := __CALLBACK_GROUP_ID;
+    timer_id := __TIMER_ID;
+    buffer_size := __BUFFER_SIZE;
+
+    overflow := 0; # 缓冲区溢出计数
+    msg_queue := []; # 消息队列
+    data := 0; 
+    state := "Inactive"; # 数据缓冲区状态
+    priority := 0; # 优先级
+    msg_cnt := 0; # 区分新旧消息
+    waste_data := 0;
+    current_time := 0;
+    ready := 0;
+
+    {
+      if(state == "Inactive"){
+        {& true} |> [](
+          start_timer[timer_id]? --> start[timer_id]!;@Start;,
+          create_sub[id]? --> @Start;,               
+          propagation_finish[id]?data --> waste_data := waste_data + 1;
+        )
+      }
+      else if(state == "Active"){
+        if(len(msg_queue) == 0){
+          {& true} |> [](
+            stop_timer[timer_id]? --> stop[timer_id]!;@Stop;,
+            destory_sub[id]? --> @Stop;,
+            poll_req[id]? --> poll_res[executor_id]!"NULL";,
+            propagation_finish[id]?data --> @PushMsg;,
+            timer[timer_id]?data --> @PushMsg;
+          )
+        }
+        else{
+          {& true} |> [](
+            stop_timer[timer_id]? --> stop[timer_id]!;@Stop;,
+            destory_sub[id]? --> @Stop;,     
+            poll_req[id]? --> @ResponsePoll;,
+            propagation_finish[id]?data --> @PushMsg;,
+            timer[timer_id]?data --> @PushMsg;,
+            ready[executor_id]! --> skip;,
+            execute[id]!bottom(msg_queue) --> @PopMsg;
+          )
+        }
+      }
+    }*
+  end
+endmodule
+
+module OutBuffer(
+  __ID,
+  __CHANNEL_LIST,
+  __BUFFER_SIZE,
+  __TRANSMISSION_DELAY
+):
+  output buffer_occupancy = len(msg_queue),overflow;
+  procedure PushData begin
+    if(len(msg_queue) < buffer_size){
+      msg_queue := push(msg_queue,{data:data.data,target_ch:data.broadcast});
+    }
+    else{
+      overflow := overflow + 1;
+    }
+    data := 0;
+  end
+
+  procedure PopData begin
+    msg_queue := get(msg_queue);
+  end
+
+  procedure Clear begin
+    {
+      if(len(msg_queue) > 0){
+        msg_queue := get(msg_queue);
+      }
+    }*(len(msg_queue) > 0)
+  end
+
+  begin
+    id := __ID;
+    channel_list := __CHANNEL_LIST;
+    buffer_size := __BUFFER_SIZE;
+    delay := __TRANSMISSION_DELAY;
+
+    overflow := 0;
+    msg_queue := [];
+    data := 0;
+    state := "Inactive";
+    {
+      if(state == "Inactive"){
+        {& true} |> [](
+          create_pub[id]? --> state := "Active";
+        )
+      }
+      else if(state == "Active"){
+        if(len(msg_queue) == 0){
+          {& true} |> [](
+            destory_pub[id]? --> state := "Inactive";@Clear;,
+            publish[id]?data --> @PushData;
+          )
+        }
+        else{
+          {
+            # 模拟传输延迟
+            t := 0;
+            {
+              {t_dot = 1 & t < delay} |> [](
+                destory_pub[id]? --> state := "Inactive";@Clear;,
+                publish[id]?data --> @PushData;
+              )
+            }*(state == "Active" && t < delay)
+            if(state == "Active"){
+              # target_ch == 0：广播
+              # target_ch != 0：单播到指定 target_ch
+              if(bottom(msg_queue).target_ch == 0){
+                i := 0;
+                {
+                  propagation_begin[channel_list[i]]!bottom(msg_queue).data;
+                  i := i + 1;
+                }*(i < len(channel_list))
+              }
+              else{
+                propagation_begin[bottom(msg_queue).target_ch]!bottom(msg_queue).data;
+              }
+              @PopData;
+            }
+          }*(state == "Active" && len(msg_queue) > 0)
+        }
+      }
+    }*
+  end
+endmodule
+
+# 只计算传播延迟
+module Channel(
+  __ID,           # Topic ID
+  __PROPAGATION_DELAY,
+  __JITTER,
+  __FROM,         # OutBuffer ID
+  __TO            # InBuffer ID
+):
+  procedure PushData begin
+    msg_queue := push(msg_queue,{data:data,finish_time:systime + delay + unidrnd(jitter + 1) - 1});
+    l := 0;
+    r := len(msg_queue) - 1;
+    if(r - l > 0){
+      i := l;
+      {
+        swapped := 0;
+        j := 0;
+        {
+          if(msg_queue[j].finish_time > msg_queue[j+1].finish_time){
+            __TMP := msg_queue[j];
+            msg_queue[j] := msg_queue[j+1];
+            msg_queue[j+1] := __TMP;
+            swapped := 1;
+          }
+          j := j + 1;
+        }*(j < r - i)
+        i := i + 1;
+      }*(swapped == 1 || i <= r)
+    }
+  end
+
+  procedure PopData begin
+    msg_queue := get(msg_queue);
+    if(len(msg_queue) == 0){
+      state := "Idle";
+    }
+  end
+
+  begin
+    id := __ID;
+    delay := __PROPAGATION_DELAY;
+    jitter := __JITTER;
+    from := __FROM;
+    to := __TO;
+
+    state := "Idle";
+    data := 0;
+    systime := 0;
+    msg_queue := [];
+
+    {
+      if(state == "Idle"){
+        {systime_dot = 1 & true} |> [](
+          propagation_begin[id]?data --> state := "Propagating";@PushData;
+        )
+      }
+      else if(state == "Propagating"){
+        fintime := bottom(msg_queue).finish_time;
+        {
+          {systime_dot = 1 & systime < fintime} |>[](
+            propagation_begin[id]?data --> @PushData;fintime := bottom(msg_queue).finish_time;
+          )
+        }*(systime < fintime)
+        propagation_finish[to]!bottom(msg_queue).data;
+        @PopData;
+      }
+    }*
+  end
+endmodule
+
+module SystemTime():
+  begin
+    systime := 0;
+    {
+      {systime_dot = 1 & true} |> [](now!systime --> skip;)
+    }*
+  end
+endmodule
+
+module SingleThreadedExecutor(
+  __ID
+):
+  # 冒泡排序，以 type 为第一关键字，priority 为第二关键字从小到大排序
+  procedure Sort begin
+    l := 0;
+    r := len(ready_set) - 1;
+    if(r - l > 0){
+      i := l;
+      {
+        swapped := 0;
+        j := 0;
+        {
+          if(ready_set[j].type > ready_set[j+1].type || 
+            (ready_set[j].type == ready_set[j+1].type && ready_set[j].priority > ready_set[j+1].priority)){
+            __TMP := ready_set[j];
+            ready_set[j] := ready_set[j+1];
+            ready_set[j+1] := __TMP;
+            swapped := 1;
+          }
+          j := j + 1;
+        }*(j < r - i)
+        i := i + 1;
+      }*(swapped == 1 || i <= r)
+    }
+  end
+
+  procedure Register begin
+    register_cnt := register_cnt + 1;
+    response[data]!register_cnt;
+    inbuffer_list := push(inbuffer_list,data);
+    data := 0;
+  end
+
+  procedure Unregister begin
+    i := 0;
+    flag := 0;
+    {
+      if(i < len(inbuffer_list)){
+        if(inbuffer_list[i] == data){
+          inbuffer_list := del(inbuffer_list,i);
+          flag := 1;
+        }
+      }
+      i := i + 1;
+    }*(flag == 0 && i < len(inbuffer_list))
+    data := 0;
+  end
+
+  begin
+    id := __ID;
+
+    state := "Idle";
+    ready_set := [];
+    data := 0;
+    register_cnt := 0;
+    inbuffer_list := [];
+    {
+      if(state == "Idle"){
+        flag := 0;
+        {
+          {& true} |> [](
+            ready[id]? --> flag := 1;,
+            end_execute[id]?data --> @Recovery;,
+            register[id]?data --> @Register;,
+            unregister[id]?data --> @Unregister;
+          )
+        }*(flag == 0)
+        # 扫描所有 InBuffer，统计就绪回调实体
+        i := 0;
+        {
+          flag := 0;
+          {
+            {& true} |> [](
+              poll_req[inbuffer_list[i]]! --> flag := 1;,
+              end_execute[id]?data --> @Recovery;,
+              register[id]?data --> @Register;,
+              unregister[id]?data --> @Unregister;
+            )
+          }*(flag == 0)
+          flag := 0;
+          {
+            {& true} |> [](
+              poll_res[id]?data --> flag := 1;,
+              end_execute[id]?data --> @Recovery;,
+              register[id]?data --> @Register;,
+              unregister[id]?data --> @Unregister;
+            )
+          }*(flag == 0)
+          if(data != "NULL"){
+            ready_set := push(ready_set,data);
+          }
+          i := i + 1;
+        }*(i < len(inbuffer_list))
+        # 按优先级排序
+        @Sort;
+        state := "Scheduling";
+      }
+      else if(state == "Scheduling"){
+        {
+          target := bottom(ready_set);
+          ready_set := get(ready_set);
+          begin_execute[target.id]!target;
+          end_execute[id]?data;
+        }*(len(ready_set) > 0)
+        state := "Idle";
+      }
+    }*
+  end
+endmodule
+
+module MultiThreadedExecutor(
+  __ID,
+  __THREAD_CNT,
+  __CALLBACK_GROUPS
+):
+  # 冒泡排序，以 type 为第一关键字，priority 为第二关键字从小到大排序
+  procedure Sort begin
+    l := 0;
+    r := len(ready_set) - 1;
+    if(r - l > 0){
+      i := l;
+      {
+        swapped := 0;
+        j := 0;
+        {
+          if(ready_set[j].type > ready_set[j+1].type||(ready_set[j].type == ready_set[j+1].type && ready_set[j].priority > ready_set[j+1].priority)){
+            __TMP := ready_set[j];
+            ready_set[j] := ready_set[j+1];
+            ready_set[j+1] := __TMP;
+            swapped := 1;
+          }
+          j := j + 1;
+        }*(j < r - i)
+        i := i + 1;
+      }*(swapped == 1 || i <= r)
+    }
+  end
+
+  procedure Recovery begin
+    if(data.group_type == "EXCLUSIVE"){
+      cbg[data.group_id].state := "OPEN";
+    }
+    idle_threads := idle_threads + 1;
+    data := 0;
+  end
+
+  procedure Register begin
+    register_cnt := register_cnt + 1;
+    response[data]!register_cnt;
+    inbuffer_list := push(inbuffer_list,data);
+    data := 0;
+  end
+
+  procedure Unregister begin
+    i := 0;
+    flag := 0;
+    {
+      if(i < len(inbuffer_list)){
+        if(inbuffer_list[i] == data){
+          inbuffer_list := del(inbuffer_list,i);
+          flag := 1;
+        }
+      }
+      i := i + 1;
+    }*(flag == 0 && i < len(inbuffer_list))
+    data := 0;
+  end
+
+  begin
+    id := __ID;
+    total_threads := __THREAD_CNT;
+    idle_threads := __THREAD_CNT;
+    callback_groups := __CALLBACK_GROUPS;
+
+    state := "Idle";
+    ready_set := [];
+    unprocess := [];
+    data := 0;
+    register_cnt := 0;
+    inbuffer_list := [];
+    total_execute_cnt := 0;
+
+    cbg := [0];
+    i := 0;
+    {
+      cbg := push(cbg,{
+        group_type: callback_groups[i].group_type,
+        state: "OPEN"
+      });
+      i := i + 1;
+    }*(i < len(callback_groups))
+
+    {
+      if(state == "Idle"){
+        # 等待回调就绪信号 ready
+        ready_set := unprocess;
+        unprocess := [];
+        if(len(ready_set) == 0){
+          flag := 0;
+          {
+            {& true} |> [](
+              ready[id]? --> flag := 1;,
+              end_execute[id]?data --> @Recovery;,
+              register[id]?data --> @Register;,
+              unregister[id]?data --> @Unregister;
+            )
+          }*(flag == 0)
+        }
+        # 扫描所有 InBuffer，统计就绪回调实体
+        i := 0;
+        {
+          # 检查当前 ready_set 中是否已包含就绪的 inbuffer
+          flag := 0;
+          if(len(ready_set) > 0){
+            j := 0;
+            {
+              if(ready_set[j].id == inbuffer_list[i]){
+                flag := 1;
+              }
+              j := j + 1;
+            }*(flag == 0 && j < len(ready_set))
+          }
+          # 如果不包含，扫描这个 inbuffer 的就绪状态
+          if(flag == 0){
+            {
+              {& true} |> [](
+                poll_req[inbuffer_list[i]]! --> flag := 1;,
+                end_execute[id]?data --> @Recovery;,
+                register[id]?data --> @Register;,
+                unregister[id]?data --> @Unregister;
+              )
+            }*(flag == 0)
+            flag := 0;
+            {
+              {& true} |> [](
+                poll_res[id]?data --> flag := 1;,
+                end_execute[id]?data --> @Recovery;,
+                register[id]?data --> @Register;,
+                unregister[id]?data --> @Unregister;
+              )
+            }*(flag == 0)
+            # 如果该 inbuffer 返回了就绪信息
+            if(data != "NULL"){
+              # 放入到 ready_set 中
+              ready_set := push(ready_set,data);
+            }
+          }
+          i := i + 1;
+        }*(i < len(inbuffer_list))
+        # 按优先级排序
+        if(len(ready_set) > 0){
+          @Sort;
+          state := "Scheduling";
+        }
+      }
+      else if(state == "Scheduling"){
+        bef_total_execute_cnt := total_execute_cnt;
+        x := 0;
+        {
+          if(idle_threads == 0){
+            {
+              {& true} |> [](
+                end_execute[id]?data --> @Recovery;,
+                register[id]?data --> @Register;,
+                unregister[id]?data --> @Unregister;
+              )
+            }*(idle_threads == 0)
+          }
+          if(cbg[ready_set[x].group_id].state == "OPEN"){
+            idle_threads := idle_threads - 1;
+            total_execute_cnt := total_execute_cnt + 1;
+            if(cbg[ready_set[x].group_id].group_type == "EXCLUSIVE"){
+              cbg[ready_set[x].group_id].state := "CLOSE";
+            }
+            flag := 0;
+            {
+              {& true} |> [](
+                begin_execute[ready_set[x].id]!ready_set[x] --> flag := 1;,
+                end_execute[id]?data --> @Recovery;,
+                unregister[id]?data --> @Unregister;
+              )
+            }*(flag == 0)
+          }
+          else{
+            unprocess := push(unprocess,ready_set[x]);
+          }
+          x := x + 1;
+        }*(x < len(ready_set))
+        if(bef_total_execute_cnt == total_execute_cnt){
+          flag := 0;
+          {
+            {& true} |> [](
+              end_execute[id]?data --> flag := 1;@Recovery;,
+              register[id]?data --> @Register;,
+              unregister[id]?data --> @Unregister;
+            )
+          }*(flag == 0)
+        }
+        state := "Idle";
+      }
+    }*
+  end
+endmodule
+
+module ClientCallback(
+  __ID,                   # callback id
+  __TYPE,                 # callback type
+  __EXECUTOR_ID,          # bundle executor id
+  __CALLBACK_GROUP_ID,    # bundle callback group id
+  __CALLBACK_GROUP_TYPE   # bundle callback group type = EXCLUSIVE
+):
+  procedure Variables begin
+    received_msg := [];
+  end
+
+  procedure Code begin
+    received_msg := push(received_msg,data);
+  end
+
+  begin
+    @Variables;
+
+    id := __ID;
+    type := __TYPE;
+    executor_id := __EXECUTOR_ID;
+    callback_group_id := __CALLBACK_GROUP_ID;
+    callback_group_type := __CALLBACK_GROUP_TYPE;
+
+    state := "BeforeExecute";
+    data := 0;
+    executed_cnt := 0;
+    activate_time := 0;
+    current_time := 0;
+    execute_delay := [];
+
+    {
+      if(state == "BeforeExecute"){
+        {& true} |> [](begin_execute[id]?data --> state := "Executing";)
+      }
+      else if(state == "Executing"){
+        execute[data.inbuffer_id]?data;
+        activate_time := data.time;
+        data := data.data;
+        # 从缓冲区中接收到的数据在 data 中
+        @Code;
+        now?current_time;
+        execute_delay := push(execute_delay,current_time - activate_time);
+        executed_cnt := executed_cnt + 1;
+        state := "AfterExecute";
+      }
+      else if(state == "AfterExecute"){
+        {& true} |> [](end_execute[executor_id]!{
+          group_id: callback_group_id,
+          group_type: callback_group_type
+        } --> state := "BeforeExecute";)
+      }
+    }*
+  end
+endmodule
+
+module TopicCallback(
+  __ID,                   # callback id
+  __TYPE,                 # callback type
+  __EXECUTOR_ID,          # bundle executor id
+  __CALLBACK_GROUP_ID,    # bundle callback group id
+  __CALLBACK_GROUP_TYPE   # bundle callback group type = EXCLUSIVE
+):
+  procedure Variables begin
+    lst := [];
+  end
+
+  procedure Code begin
+    lst := push(lst,data);
+    a := unidrnd(10);
+    b := unidrnd(10);
+    publish[3]!{
+      data:{
+        a: a,
+        b: b,
+        index: data.index,
+        channel:3
+      },
+      broadcast:0
+    };
+  end
+
+  begin
+    @Variables;
+
+    id := __ID;
+    type := __TYPE;
+    executor_id := __EXECUTOR_ID;
+    callback_group_id := __CALLBACK_GROUP_ID;
+    callback_group_type := __CALLBACK_GROUP_TYPE;
+
+    state := "BeforeExecute";
+    data := 0;
+    executed_cnt := 0;
+    activate_time := 0;
+    current_time := 0;
+    execute_delay := [];
+
+    {
+      if(state == "BeforeExecute"){
+        {& true} |> [](begin_execute[id]?data --> state := "Executing";)
+      }
+      else if(state == "Executing"){
+        execute[data.inbuffer_id]?data;
+        activate_time := data.time;
+        data := data.data;
+        # 从缓冲区中接收到的数据在 data 中
+        @Code;
+        now?current_time;
+        execute_delay := push(execute_delay,current_time - activate_time);
+        executed_cnt := executed_cnt + 1;
+        state := "AfterExecute";
+      }
+      else if(state == "AfterExecute"){
+        {& true} |> [](end_execute[executor_id]!{
+          group_id: callback_group_id,
+          group_type: callback_group_type
+        } --> state := "BeforeExecute";)
+      }
+    }*
+  end
+endmodule
+
+module ServerCallback(
+  __ID,                    # callback id
+  __TYPE,                  # callback type: 1(timer),2(topic),3(server),4(client)
+  __EXECUTOR_ID,           # callback 绑定的 executor 的 id
+  __CALLBACK_GROUP_ID,     # callback group id（对于每个 executor 来说都是重新编号的）
+  __CALLBACK_GROUP_TYPE,   # callback group type: "REENTRANT", "EXCLUSIVE"
+  __CALCULATE_DELAY        # 计算延迟
+):
+  procedure Variables begin
+
+  end
+
+  procedure Calculate begin
+    data := {
+      a: data.a,
+      b: data.b,
+      sum: data.a + data.b,
+      index: data.index,
+      channel: data.channel
+    };
+  end
+
+  begin
+    @Variables;
+
+    id := __ID;
+    type := __TYPE;
+    executor_id := __EXECUTOR_ID;
+    callback_group_id := __CALLBACK_GROUP_ID;
+    callback_group_type := __CALLBACK_GROUP_TYPE;
+    calculate_delay := __CALCULATE_DELAY;
+
+    list := [];
+    executed_cnt := 0;
+    systime := 0;
+    execute_delay := [];
+    {
+      if(len(list) == 0){
+        {systime_dot = 1 & true} |> [](
+          begin_execute[id]?data --> 
+            execute[data.inbuffer_id]?data;
+            execute_delay := push(execute_delay,systime + calculate_delay - data.time);
+            data := data.data;
+            @Calculate;
+            list := push(list,{data:data,time:systime + calculate_delay});
+        )
+      }
+      else{
+        i := 0;
+        min_time := 2147483647;
+        min_i := -1;
+        {
+          if(list[i].time < min_time){
+            min_time := list[i].time;
+            min_i := i;
+          }
+          i := i + 1;
+        }*(i < len(list))
+        {
+          {systime_dot = 1 & systime < min_time} |> [](
+            begin_execute[id]?data -->
+              execute[data.inbuffer_id]?data;
+              execute_delay := push(execute_delay,systime + calculate_delay - data.time);
+              data := data.data;
+              @Calculate;
+              list := push(list,{data:data,time:systime + calculate_delay});
+          )
+        }*(systime < min_time)
+        data := list[min_i].data;
+        list := del(list,min_i);
+        # 发送数据
+        publish[2]!{
+          data:{
+            a:data.a,
+            b:data.b,
+            sum:data.sum,
+            index:data.index
+          },
+          broadcast:data.channel
+        };
+        # 结束执行
+        end_execute[executor_id]!{
+          group_id: callback_group_id,
+          group_type: callback_group_type
+        };
+        executed_cnt := executed_cnt + 1;
+      }
+    }*
+  end
+endmodule
+
+module TimerCallback(
+  __ID,                   # callback id
+  __TYPE,                 # callback type
+  __EXECUTOR_ID,          # bundle executor id
+  __CALLBACK_GROUP_ID,    # bundle callback group id
+  __CALLBACK_GROUP_TYPE   # bundle callback group type = EXCLUSIVE
+):
+  procedure Variables begin
+    idx := 0;
+  end
+
+  procedure Code begin
+    idx := idx + 1;
+    publish[1]!{
+      data:{
+        index: idx
+      },
+      broadcast: 0
+    };
+  end
+
+  begin
+    @Variables;
+
+    id := __ID;
+    type := __TYPE;
+    executor_id := __EXECUTOR_ID;
+    callback_group_id := __CALLBACK_GROUP_ID;
+    callback_group_type := __CALLBACK_GROUP_TYPE;
+
+    state := "BeforeExecute";
+    data := 0;
+    executed_cnt := 0;
+    activate_time := 0;
+    current_time := 0;
+    execute_delay := [];
+
+    {
+      if(state == "BeforeExecute"){
+        {& true} |> [](begin_execute[id]?data --> state := "Executing";)
+      }
+      else if(state == "Executing"){
+        execute[data.inbuffer_id]?data;
+        activate_time := data.time;
+        data := data.data;
+        # 从缓冲区中接收到的数据在 data 中
+        @Code;
+        now?current_time;
+        execute_delay := push(execute_delay,current_time - activate_time);
+        executed_cnt := executed_cnt + 1;
+        state := "AfterExecute";
+      }
+      else if(state == "AfterExecute"){
+        {& true} |> [](end_execute[executor_id]!{
+          group_id: callback_group_id,
+          group_type: callback_group_type
+        } --> state := "BeforeExecute";)
+      }
+    }*
+  end
+endmodule
+
+module Node3_constructor():
+  begin
+    create_sub[3]!;
+    create_pub[2]!;
+  end
+endmodule
+
+module Node2_constructor():
+  begin
+    create_sub[2]!;
+    create_pub[3]!;
+    create_sub[4]!;
+  end
+endmodule
+
+module Node1_constructor():
+  begin
+    start_timer[1]!;
+    create_pub[1]!;
+  end
+endmodule
+
+system
+  SystemTime = SystemTime() ||
+  ## ---------- Timer ----------------------
+  ## Timer(id, period, jitter, time_step)
+  # timer:Timer1 id:1 period:5 jitter:0
+  Timer1 = Timer($1,$5,$0,$1) ||
+  ## ---------- InBuffer -------------------
+  ## InBuffer(id, executor_id, callback_id, callback_type, callback_group_id, timer_id, buffer_size)
+  # InBuffer of timer:Timer1 callback:TimerCallback
+  Timer1_timerbuffer = InBuffer($1,$1,$1,$1,$0,$1,$1) ||
+  sub_subscriber = InBuffer($2,$2,$2,$2,$1,$0,$10) ||
+  service_inbuffer = InBuffer($3,$3,$3,$3,$1,$0,$10) ||
+  service_res_ClientCallback = InBuffer($4,$2,$4,$4,$2,$0,$10) ||
+  ## ---------- OutBuffer ------------------
+  ## OutBuffer(id, channel_list, buffer_size, transmission_delay)
+  pub_publisher = OutBuffer($1,$[1],$10,$1) ||
+  service_outbuffer = OutBuffer($2,$[],$65535,$1) ||
+  TopicCallback_req_service = OutBuffer($3,$[2],$10,$1) ||
+  ## ---------- Channel --------------------
+  ## Channel(id, delay, jitter, from, to)
+  # ----- topic:topic channel begin -----
+  channel_1 = Channel($1,$10,$3,$1,$2) ||
+  # ----- topic:topic channel end -------
+  channel_2 = Channel($2,$10,$3,$3,$3) ||
+  channel_3 = Channel($3,$10,$3,$2,$4) ||
+  ## ---------- Executor -------------------
+  ## SingleThreadedExecutor(id)
+  ## MultiThreadExecutor(id, thread_cnt, callback_group_list)
+  Executor1 = SingleThreadedExecutor($1) ||
+  Executor3 = MultiThreadedExecutor($3,$8,$[{group_id:1,group_type:"REENTRANT"}]) ||
+  Executor2 = MultiThreadedExecutor($2,$2,$[{group_id:1,group_type:"EXCLUSIVE"},{group_id:2,group_type:"EXCLUSIVE"}]) ||
+  ## ---------- Callback -------------------
+  ## ExclusiveCallback(id, type, executor_id, callback_group_id, callback_group_type)
+  ## ReentrantCallback(id, type, executor_id, callback_group_id, callback_group_type, calculate_delay)
+  ClientCallback = ClientCallback($4,$4,$2,$2,$"EXCLUSIVE") ||
+  TopicCallback = TopicCallback($2,$2,$2,$1,$"EXCLUSIVE") ||
+  ServerCallback = ServerCallback($3,$3,$3,$1,$"REENTRANT",$0) ||
+  TimerCallback = TimerCallback($1,$1,$1,$0,$"EXCLUSIVE") ||
+  ## ---------- Node Constructor -----------
+  Node3_constructor = Node3_constructor() ||
+  Node2_constructor = Node2_constructor() ||
+  Node1_constructor = Node1_constructor()
+endsystem
+
+# 创建/删除信道/定时器：
+# 创建 Timer --> start_timer[timer_id]!
+# 暂停/删除 Timer --> stop_timer[timer_id]!
+# 创建 Publisher --> create_pub[outbuffer_id]!
+# 删除 Publisher --> destory_pub[outbuffer_id]!
+# 创建 Subscriber --> create_sub[inbuffer_id]!
+# 删除 Subscriber --> destory_sub[inbuffer_id]!
+# Topic 发送数据：
+# publish[outbuffer_id]!{data:...,broadcast:...} 只有data会被发送到目标 InBuffer

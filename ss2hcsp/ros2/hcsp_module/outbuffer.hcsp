@@ -1,0 +1,83 @@
+module OutBuffer(
+  __ID,
+  __CHANNEL_LIST,
+  __BUFFER_SIZE,
+  __TRANSMISSION_DELAY
+):
+  output buffer_occupancy = len(msg_queue),overflow;
+  procedure PushData begin
+    if(len(msg_queue) < buffer_size){
+      msg_queue := push(msg_queue,{data:data.data,target_ch:data.broadcast});
+    }
+    else{
+      overflow := overflow + 1;
+    }
+    data := 0;
+  end
+
+  procedure PopData begin
+    msg_queue := get(msg_queue);
+  end
+
+  procedure Clear begin
+    {
+      if(len(msg_queue) > 0){
+        msg_queue := get(msg_queue);
+      }
+    }*(len(msg_queue) > 0)
+  end
+
+  begin
+    id := __ID;
+    channel_list := __CHANNEL_LIST;
+    buffer_size := __BUFFER_SIZE;
+    delay := __TRANSMISSION_DELAY;
+
+    overflow := 0;
+    msg_queue := [];
+    data := 0;
+    state := "Inactive";
+    {
+      if(state == "Inactive"){
+        {& true} |> [](
+          create_pub[id]? --> state := "Active";
+        )
+      }
+      else if(state == "Active"){
+        if(len(msg_queue) == 0){
+          {& true} |> [](
+            destory_pub[id]? --> state := "Inactive";@Clear;,
+            publish[id]?data --> @PushData;
+          )
+        }
+        else{
+          {
+            # 模拟传输延迟
+            t := 0;
+            {
+              {t_dot = 1 & t < delay} |> [](
+                destory_pub[id]? --> state := "Inactive";@Clear;,
+                publish[id]?data --> @PushData;
+              )
+            }*(state == "Active" && t < delay)
+            if(state == "Active"){
+              # target_ch == 0：广播
+              # target_ch != 0：单播到指定 target_ch
+              if(bottom(msg_queue).target_ch == 0){
+                i := 0;
+                {
+                  propagation_begin[channel_list[i]]!bottom(msg_queue).data;
+                  i := i + 1;
+                }*(i < len(channel_list))
+              }
+              else{
+                propagation_begin[bottom(msg_queue).target_ch]!bottom(msg_queue).data;
+              }
+              @PopData;
+            }
+          }*(state == "Active" && len(msg_queue) > 0)
+        }
+      }
+    }*
+  end
+endmodule

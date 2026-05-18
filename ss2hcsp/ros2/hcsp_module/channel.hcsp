@@ -1,0 +1,69 @@
+# 只计算传播延迟
+module Channel(
+  __ID,           # Topic ID
+  __PROPAGATION_DELAY,
+  __JITTER,
+  __FROM,         # OutBuffer ID
+  __TO            # InBuffer ID
+):
+  procedure PushData begin
+    msg_queue := push(msg_queue,{data:data,finish_time:systime + delay + unidrnd(jitter + 1) - 1});
+    l := 0;
+    r := len(msg_queue) - 1;
+    if(r - l > 0){
+      i := l;
+      {
+        swapped := 0;
+        j := 0;
+        {
+          if(msg_queue[j].finish_time > msg_queue[j+1].finish_time){
+            __TMP := msg_queue[j];
+            msg_queue[j] := msg_queue[j+1];
+            msg_queue[j+1] := __TMP;
+            swapped := 1;
+          }
+          j := j + 1;
+        }*(j < r - i)
+        i := i + 1;
+      }*(swapped == 1 || i <= r)
+    }
+  end
+
+  procedure PopData begin
+    msg_queue := get(msg_queue);
+    if(len(msg_queue) == 0){
+      state := "Idle";
+    }
+  end
+
+  begin
+    id := __ID;
+    delay := __PROPAGATION_DELAY;
+    jitter := __JITTER;
+    from := __FROM;
+    to := __TO;
+
+    state := "Idle";
+    data := 0;
+    systime := 0;
+    msg_queue := [];
+
+    {
+      if(state == "Idle"){
+        {systime_dot = 1 & true} |> [](
+          propagation_begin[id]?data --> state := "Propagating";@PushData;
+        )
+      }
+      else if(state == "Propagating"){
+        fintime := bottom(msg_queue).finish_time;
+        {
+          {systime_dot = 1 & systime < fintime} |>[](
+            propagation_begin[id]?data --> @PushData;fintime := bottom(msg_queue).finish_time;
+          )
+        }*(systime < fintime)
+        propagation_finish[to]!bottom(msg_queue).data;
+        @PopData;
+      }
+    }*
+  end
+endmodule

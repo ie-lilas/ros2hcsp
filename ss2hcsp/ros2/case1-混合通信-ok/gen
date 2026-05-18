@@ -1,0 +1,53 @@
+signed main() {
+    // 创建 Callback
+    Callback* timer_callback = new Callback("TimerCallback", CallbackType::TIMER);
+    Callback* topic_callback = new Callback("TopicCallback", CallbackType::TOPIC);
+    Callback* server_callback = new Callback("ServerCallback", CallbackType::SERVER);
+    Callback* client_callback = (new Callback("ClientCallback", CallbackType::CLIENT))
+        ->set_calculate_delay(10);
+
+    // 创建 CallbackGroup
+    CallbackGroup* cbg1 = (new CallbackGroup("cbg1", CallbackGroupType::EXCLUSIVE))
+        ->add_callback(timer_callback);
+    CallbackGroup* cbg2_1 = (new CallbackGroup("cbg2_1", CallbackGroupType::EXCLUSIVE))
+        ->add_callback(topic_callback);
+    CallbackGroup* cbg2_2 = (new CallbackGroup("cbg2_2", CallbackGroupType::EXCLUSIVE))
+        ->add_callback(client_callback);
+    CallbackGroup* cbg3 = (new CallbackGroup("cbg3", CallbackGroupType::REENTRANT))
+        ->add_callback(server_callback);
+
+    // 创建 Node
+    Node* node1 = (new Node("Node1"))
+        ->add_callback_group(cbg1);
+    Node* node2 = (new Node("Node2"))
+        ->add_callback_group(cbg2_1)
+        ->add_callback_group(cbg2_2);
+    Node* node3 = (new Node("Node3"))
+        ->add_callback_group(cbg3);
+
+    // 创建 Timer
+    Timer* timer1 = (new Timer("Timer1", 5, 0))
+        ->bundle_callback(timer_callback);
+
+    // 创建 Topic
+    Topic* topic = (new Topic("topic"))
+        ->add_publisher("pub", node1, 10, 1)
+        ->add_subscriber("sub", topic_callback, 10)
+        ->set_channel_properties(node1, node2, 10, 3);
+
+    // 创建 Service
+    Service* service = (new Service("service"))
+        ->set_server(server_callback, 1, 10)
+        ->add_client(topic_callback, 10, 1, client_callback, 10)
+        ->set_channel_properties(node2, node3, 10, 3)
+        ->set_channel_properties(node3, node2, 10, 3);
+
+    // 创建 Executor
+    SingleThreadedExecutor* exec1 = new SingleThreadedExecutor("Executor1", { node1 });
+    MultiThreadedExecutor* exec2 = new MultiThreadedExecutor("Executor2", 2, { node2 });
+    MultiThreadedExecutor* exec3 = new MultiThreadedExecutor("Executor3", 8, { node3 });
+    // 生成 hcsp 框架
+    build();
+
+    return 0;
+}

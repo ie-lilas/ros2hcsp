@@ -1,0 +1,75 @@
+module ReentrantCallback(
+  __ID,                    # callback id
+  __TYPE,                  # callback type: 1(timer),2(topic),3(server),4(client)
+  __EXECUTOR_ID,           # callback 绑定的 executor 的 id
+  __CALLBACK_GROUP_ID,     # callback group id（对于每个 executor 来说都是重新编号的）
+  __CALLBACK_GROUP_TYPE,   # callback group type: "REENTRANT", "EXCLUSIVE"
+  __CALCULATE_DELAY        # 计算延迟
+):
+  procedure Variables begin
+
+  end
+
+  procedure Calculate begin
+    # 对 Data 进行处理，并重新返回给 Data
+  end
+
+  begin
+    @Variables;
+
+    id := __ID;
+    type := __TYPE;
+    executor_id := __EXECUTOR_ID;
+    callback_group_id := __CALLBACK_GROUP_ID;
+    callback_group_type := __CALLBACK_GROUP_TYPE;
+    calculate_delay := __CALCULATE_DELAY;
+
+    list := [];
+    executed_cnt := 0;
+    systime := 0;
+    execute_delay := [];
+    {
+      if(len(list) == 0){
+        {systime_dot = 1 & true} |> [](
+          begin_execute[id]?data --> 
+            execute[data.inbuffer_id]?data;
+            execute_delay := push(execute_delay,systime + calculate_delay - data.time);
+            data := data.data;
+            @Calculate;
+            list := push(list,{data:data,time:systime + calculate_delay});
+        )
+      }
+      else{
+        i := 0;
+        min_time := 2147483647;
+        min_i := -1;
+        {
+          if(list[i].time < min_time){
+            min_time := list[i].time;
+            min_i := i;
+          }
+          i := i + 1;
+        }*(i < len(list))
+        {
+          {systime_dot = 1 & systime < min_time} |> [](
+            begin_execute[id]?data -->
+              execute[data.inbuffer_id]?data;
+              execute_delay := push(execute_delay,systime + calculate_delay - data.time);
+              data := data.data;
+              @Calculate;
+              list := push(list,{data:data,time:systime + calculate_delay});
+          )
+        }*(systime < min_time)
+        data := list[min_i].data;
+        list := del(list,min_i);
+        # 发送数据
+        # 结束执行
+        end_execute[executor_id]!{
+          group_id: callback_group_id,
+          group_type: callback_group_type
+        };
+        executed_cnt := executed_cnt + 1;
+      }
+    }*
+  end
+endmodule

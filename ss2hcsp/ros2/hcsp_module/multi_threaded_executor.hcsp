@@ -1,0 +1,193 @@
+module MultiThreadedExecutor(
+  __ID,
+  __THREAD_CNT,
+  __CALLBACK_GROUPS
+):
+  # 冒泡排序，以 type 为第一关键字，priority 为第二关键字从小到大排序
+  procedure Sort begin
+    l := 0;
+    r := len(ready_set) - 1;
+    if(r - l > 0){
+      i := l;
+      {
+        swapped := 0;
+        j := 0;
+        {
+          if(ready_set[j].type > ready_set[j+1].type||(ready_set[j].type == ready_set[j+1].type && ready_set[j].priority > ready_set[j+1].priority)){
+            __TMP := ready_set[j];
+            ready_set[j] := ready_set[j+1];
+            ready_set[j+1] := __TMP;
+            swapped := 1;
+          }
+          j := j + 1;
+        }*(j < r - i)
+        i := i + 1;
+      }*(swapped == 1 || i <= r)
+    }
+  end
+
+  procedure Recovery begin
+    if(data.group_type == "EXCLUSIVE"){
+      cbg[data.group_id].state := "OPEN";
+    }
+    idle_threads := idle_threads + 1;
+    data := 0;
+  end
+
+  procedure Register begin
+    register_cnt := register_cnt + 1;
+    response[data]!register_cnt;
+    inbuffer_list := push(inbuffer_list,data);
+    data := 0;
+  end
+
+  procedure Unregister begin
+    i := 0;
+    flag := 0;
+    {
+      if(i < len(inbuffer_list)){
+        if(inbuffer_list[i] == data){
+          inbuffer_list := del(inbuffer_list,i);
+          flag := 1;
+        }
+      }
+      i := i + 1;
+    }*(flag == 0 && i < len(inbuffer_list))
+    data := 0;
+  end
+
+  begin
+    id := __ID;
+    total_threads := __THREAD_CNT;
+    idle_threads := __THREAD_CNT;
+    callback_groups := __CALLBACK_GROUPS;
+
+    state := "Idle";
+    ready_set := [];
+    unprocess := [];
+    data := 0;
+    register_cnt := 0;
+    inbuffer_list := [];
+    total_execute_cnt := 0;
+
+    cbg := [0];
+    i := 0;
+    {
+      cbg := push(cbg,{
+        group_type: callback_groups[i].group_type,
+        state: "OPEN"
+      });
+      i := i + 1;
+    }*(i < len(callback_groups))
+
+    {
+      if(state == "Idle"){
+        # 等待回调就绪信号 ready
+        ready_set := unprocess;
+        unprocess := [];
+        if(len(ready_set) == 0){
+          flag := 0;
+          {
+            {& true} |> [](
+              ready[id]? --> flag := 1;,
+              end_execute[id]?data --> @Recovery;,
+              register[id]?data --> @Register;,
+              unregister[id]?data --> @Unregister;
+            )
+          }*(flag == 0)
+        }
+        # 扫描所有 InBuffer，统计就绪回调实体
+        i := 0;
+        {
+          # 检查当前 ready_set 中是否已包含就绪的 inbuffer
+          flag := 0;
+          if(len(ready_set) > 0){
+            j := 0;
+            {
+              if(ready_set[j].id == inbuffer_list[i]){
+                flag := 1;
+              }
+              j := j + 1;
+            }*(flag == 0 && j < len(ready_set))
+          }
+          # 如果不包含，扫描这个 inbuffer 的就绪状态
+          if(flag == 0){
+            {
+              {& true} |> [](
+                poll_req[inbuffer_list[i]]! --> flag := 1;,
+                end_execute[id]?data --> @Recovery;,
+                register[id]?data --> @Register;,
+                unregister[id]?data --> @Unregister;
+              )
+            }*(flag == 0)
+            flag := 0;
+            {
+              {& true} |> [](
+                poll_res[id]?data --> flag := 1;,
+                end_execute[id]?data --> @Recovery;,
+                register[id]?data --> @Register;,
+                unregister[id]?data --> @Unregister;
+              )
+            }*(flag == 0)
+            # 如果该 inbuffer 返回了就绪信息
+            if(data != "NULL"){
+              # 放入到 ready_set 中
+              ready_set := push(ready_set,data);
+            }
+          }
+          i := i + 1;
+        }*(i < len(inbuffer_list))
+        # 按优先级排序
+        if(len(ready_set) > 0){
+          @Sort;
+          state := "Scheduling";
+        }
+      }
+      else if(state == "Scheduling"){
+        bef_total_execute_cnt := total_execute_cnt;
+        x := 0;
+        {
+          if(idle_threads == 0){
+            {
+              {& true} |> [](
+                end_execute[id]?data --> @Recovery;,
+                register[id]?data --> @Register;,
+                unregister[id]?data --> @Unregister;
+              )
+            }*(idle_threads == 0)
+          }
+          if(cbg[ready_set[x].group_id].state == "OPEN"){
+            idle_threads := idle_threads - 1;
+            total_execute_cnt := total_execute_cnt + 1;
+            if(cbg[ready_set[x].group_id].group_type == "EXCLUSIVE"){
+              cbg[ready_set[x].group_id].state := "CLOSE";
+            }
+            flag := 0;
+            {
+              {& true} |> [](
+                begin_execute[ready_set[x].id]!ready_set[x] --> flag := 1;,
+                end_execute[id]?data --> @Recovery;,
+                unregister[id]?data --> @Unregister;
+              )
+            }*(flag == 0)
+          }
+          else{
+            unprocess := push(unprocess,ready_set[x]);
+          }
+          x := x + 1;
+        }*(x < len(ready_set))
+        if(bef_total_execute_cnt == total_execute_cnt){
+          flag := 0;
+          {
+            {& true} |> [](
+              end_execute[id]?data --> flag := 1;@Recovery;,
+              register[id]?data --> @Register;,
+              unregister[id]?data --> @Unregister;
+            )
+          }*(flag == 0)
+        }
+        state := "Idle";
+      }
+    }*
+  end
+endmodule

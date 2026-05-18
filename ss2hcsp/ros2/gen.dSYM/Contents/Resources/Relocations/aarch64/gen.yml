@@ -1,0 +1,5 @@
+---
+triple:          'arm64-apple-darwin'
+binary-path:     '/Volumes/projects/mars/ss2hcsp/ros2/gen'
+relocations:     []
+...

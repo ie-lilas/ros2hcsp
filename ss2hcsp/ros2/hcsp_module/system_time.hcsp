@@ -1,0 +1,8 @@
+module SystemTime():
+  begin
+    systime := 0;
+    {
+      {systime_dot = 1 & true} |> [](now!systime --> skip;)
+    }*
+  end
+endmodule

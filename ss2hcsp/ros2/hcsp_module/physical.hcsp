@@ -1,0 +1,24 @@
+module Physical(
+    __ID
+):
+  procedure Variables begin
+
+  end
+
+  procedure SetParameters begin
+  
+  end
+
+  begin
+    id := __ID;
+    data := 0;
+
+    @Variables;
+    {
+      {ODE & true} |> [](
+        get_parameters[id]!{} --> skip;,
+        set_parameters[id]?data --> @SetParameters;
+      )
+    }*
+  end
+endmodule

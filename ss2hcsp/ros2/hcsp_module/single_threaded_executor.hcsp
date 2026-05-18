@@ -1,0 +1,110 @@
+module SingleThreadedExecutor(
+  __ID
+):
+  # 冒泡排序，以 type 为第一关键字，priority 为第二关键字从小到大排序
+  procedure Sort begin
+    l := 0;
+    r := len(ready_set) - 1;
+    if(r - l > 0){
+      i := l;
+      {
+        swapped := 0;
+        j := 0;
+        {
+          if(ready_set[j].type > ready_set[j+1].type || 
+            (ready_set[j].type == ready_set[j+1].type && ready_set[j].priority > ready_set[j+1].priority)){
+            __TMP := ready_set[j];
+            ready_set[j] := ready_set[j+1];
+            ready_set[j+1] := __TMP;
+            swapped := 1;
+          }
+          j := j + 1;
+        }*(j < r - i)
+        i := i + 1;
+      }*(swapped == 1 || i <= r)
+    }
+  end
+
+  procedure Register begin
+    register_cnt := register_cnt + 1;
+    response[data]!register_cnt;
+    inbuffer_list := push(inbuffer_list,data);
+    data := 0;
+  end
+
+  procedure Unregister begin
+    i := 0;
+    flag := 0;
+    {
+      if(i < len(inbuffer_list)){
+        if(inbuffer_list[i] == data){
+          inbuffer_list := del(inbuffer_list,i);
+          flag := 1;
+        }
+      }
+      i := i + 1;
+    }*(flag == 0 && i < len(inbuffer_list))
+    data := 0;
+  end
+
+  begin
+    id := __ID;
+
+    state := "Idle";
+    ready_set := [];
+    data := 0;
+    register_cnt := 0;
+    inbuffer_list := [];
+    {
+      if(state == "Idle"){
+        flag := 0;
+        {
+          {& true} |> [](
+            ready[id]? --> flag := 1;,
+            end_execute[id]?data --> @Recovery;,
+            register[id]?data --> @Register;,
+            unregister[id]?data --> @Unregister;
+          )
+        }*(flag == 0)
+        # 扫描所有 InBuffer，统计就绪回调实体
+        i := 0;
+        {
+          flag := 0;
+          {
+            {& true} |> [](
+              poll_req[inbuffer_list[i]]! --> flag := 1;,
+              end_execute[id]?data --> @Recovery;,
+              register[id]?data --> @Register;,
+              unregister[id]?data --> @Unregister;
+            )
+          }*(flag == 0)
+          flag := 0;
+          {
+            {& true} |> [](
+              poll_res[id]?data --> flag := 1;,
+              end_execute[id]?data --> @Recovery;,
+              register[id]?data --> @Register;,
+              unregister[id]?data --> @Unregister;
+            )
+          }*(flag == 0)
+          if(data != "NULL"){
+            ready_set := push(ready_set,data);
+          }
+          i := i + 1;
+        }*(i < len(inbuffer_list))
+        # 按优先级排序
+        @Sort;
+        state := "Scheduling";
+      }
+      else if(state == "Scheduling"){
+        {
+          target := bottom(ready_set);
+          ready_set := get(ready_set);
+          begin_execute[target.id]!target;
+          end_execute[id]?data;
+        }*(len(ready_set) > 0)
+        state := "Idle";
+      }
+    }*
+  end
+endmodule

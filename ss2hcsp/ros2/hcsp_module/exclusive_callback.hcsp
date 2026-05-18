@@ -1,0 +1,55 @@
+module ExclusiveCallback(
+  __ID,                   # callback id
+  __TYPE,                 # callback type
+  __EXECUTOR_ID,          # bundle executor id
+  __CALLBACK_GROUP_ID,    # bundle callback group id
+  __CALLBACK_GROUP_TYPE   # bundle callback group type = EXCLUSIVE
+):
+  procedure Variables begin
+    # your code variables here
+  end
+
+  procedure Code begin
+    # your code here
+  end
+
+  begin
+    @Variables;
+
+    id := __ID;
+    type := __TYPE;
+    executor_id := __EXECUTOR_ID;
+    callback_group_id := __CALLBACK_GROUP_ID;
+    callback_group_type := __CALLBACK_GROUP_TYPE;
+
+    state := "BeforeExecute";
+    data := 0;
+    executed_cnt := 0;
+    activate_time := 0;
+    current_time := 0;
+    execute_delay := [];
+
+    {
+      if(state == "BeforeExecute"){
+        {& true} |> [](begin_execute[id]?data --> state := "Executing";)
+      }
+      else if(state == "Executing"){
+        execute[data.inbuffer_id]?data;
+        activate_time := data.time;
+        data := data.data;
+        # 从缓冲区中接收到的数据在 data 中
+        @Code;
+        now?current_time;
+        execute_delay := push(execute_delay,current_time - activate_time);
+        executed_cnt := executed_cnt + 1;
+        state := "AfterExecute";
+      }
+      else if(state == "AfterExecute"){
+        {& true} |> [](end_execute[executor_id]!{
+          group_id: callback_group_id,
+          group_type: callback_group_type
+        } --> state := "BeforeExecute";)
+      }
+    }*
+  end
+endmodule

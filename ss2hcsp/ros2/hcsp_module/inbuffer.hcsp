@@ -1,0 +1,127 @@
+module InBuffer(
+  __ID,
+  __EXECUTOR_ID,
+  __CALLBACK_ID,
+  __CALLBACK_TYPE,
+  __CALLBACK_GROUP_ID,
+  __TIMER_ID,
+  __BUFFER_SIZE
+):
+  output msg_cnt,buffer_occupancy = len(msg_queue),overflow;
+  procedure PushMsg begin
+    msg_cnt := msg_cnt + 1;
+    now?current_time;
+    if(len(msg_queue) < buffer_size){
+      msg_queue := push(msg_queue,{data:data,rk:msg_cnt,time:current_time});
+    }
+    else {
+      overflow := overflow + 1;
+      i := 0;
+      min_id := -1;
+      min_num := 2147483647;
+      {
+        if(msg_queue[i].rk < min_num){
+          min_num := msg_queue[i].rk;
+          min_id := i;
+        }
+        i := i + 1;
+      }*(i < len(msg_queue))
+      msg_queue[min_id] := {data:data,rk:msg_cnt,time:current_time};
+    }
+    data := 0;
+  end
+
+  procedure PopMsg begin
+    ready := 0;
+    msg_queue := get(msg_queue);
+  end
+
+  procedure ResponsePoll begin
+    if(ready == 0){
+      ready := 1;
+      poll_res[executor_id]!{
+        id: callback_id,
+        type: callback_type,
+        priority: priority,
+        group_id: callback_group_id,
+        inbuffer_id: id
+      };
+    }
+    else{
+      poll_res[executor_id]!"NULL";
+    }
+  end
+
+  procedure Clear begin
+    {
+      if(len(msg_queue) > 0){
+        msg_queue := get(msg_queue);
+      }
+    }*(len(msg_queue) > 0)
+    priority := 0;
+  end
+
+  procedure Start begin
+    state := "Active";
+    register[executor_id]!id; # 向 Executor 注册
+    response[id]?priority;    # 得到同类型调度优先级
+  end
+
+  procedure Stop begin
+    state := "Inactive";
+    @Clear;
+    unregister[executor_id]!id;
+  end
+
+  begin
+    id := __ID;
+    executor_id := __EXECUTOR_ID;
+    callback_id := __CALLBACK_ID;
+    callback_type := __CALLBACK_TYPE;
+    callback_group_id := __CALLBACK_GROUP_ID;
+    timer_id := __TIMER_ID;
+    buffer_size := __BUFFER_SIZE;
+
+    overflow := 0; # 缓冲区溢出计数
+    msg_queue := []; # 消息队列
+    data := 0; 
+    state := "Inactive"; # 数据缓冲区状态
+    priority := 0; # 优先级
+    msg_cnt := 0; # 区分新旧消息
+    waste_data := 0;
+    current_time := 0;
+    ready := 0;
+
+    {
+      if(state == "Inactive"){
+        {& true} |> [](
+          start_timer[timer_id]? --> start[timer_id]!;@Start;,
+          create_sub[id]? --> @Start;,               
+          propagation_finish[id]?data --> waste_data := waste_data + 1;
+        )
+      }
+      else if(state == "Active"){
+        if(len(msg_queue) == 0){
+          {& true} |> [](
+            stop_timer[timer_id]? --> stop[timer_id]!;@Stop;,
+            destory_sub[id]? --> @Stop;,
+            poll_req[id]? --> poll_res[executor_id]!"NULL";,
+            propagation_finish[id]?data --> @PushMsg;,
+            timer[timer_id]?data --> @PushMsg;
+          )
+        }
+        else{
+          {& true} |> [](
+            stop_timer[timer_id]? --> stop[timer_id]!;@Stop;,
+            destory_sub[id]? --> @Stop;,     
+            poll_req[id]? --> @ResponsePoll;,
+            propagation_finish[id]?data --> @PushMsg;,
+            timer[timer_id]?data --> @PushMsg;,
+            ready[executor_id]! --> skip;,
+            execute[id]!bottom(msg_queue) --> @PopMsg;
+          )
+        }
+      }
+    }*
+  end
+endmodule

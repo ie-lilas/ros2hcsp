@@ -1,0 +1,46 @@
+module Timer(
+  __ID,
+  __PERIOD,
+  __JITTER,
+  __TIME_STEP
+):
+  begin
+    id := __ID;
+    period := __PERIOD;
+    jitter := __JITTER;
+    time_step := __TIME_STEP;
+
+    state := "Stop";
+    {
+      if (state == "Stop"){
+        start[id]?;   
+        state := "Start";
+      }
+      else if (state == "Start"){
+        t := 0;
+        {
+          {t_dot = 1 & t < period} |> [](
+            stop[id]? --> state := "Stop";
+          )
+        }*(state == "Start" && t < period) 
+        # 模拟抖动
+        if(jitter != 0){
+          count := 0;
+          {
+            rnd := bernoulli(0.5);
+            if(rnd == 1){
+              t := 0;
+              {
+                {t_dot = 1 & t < time_step} |> [](
+                  stop[id]? --> state := "Stop";
+                )
+              }*(state == "Start" && t < time_step)
+            }
+            count := count + 1;
+          }*(state == "Start" && count < jitter / time_step)
+        }
+        if(state == "Start"){timer[id]!"trigger";}
+      }
+    }*
+  end
+endmodule
